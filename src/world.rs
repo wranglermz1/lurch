@@ -1,5 +1,7 @@
 //! Level collision: a swept player hull against triangles, answering the movement code's
 //! traces the way the engine's do (Source conventions: a 1/32 skin, endpos = start + f·delta).
+//! A hull is an upright capsule as wide as its box: that is what Apex Legends' engine (Respawn's
+//! modified Source, here the R5Reloaded build) sweeps, and what its recorded rays carry.
 //! Triangles come from memory or from a HAVM `.mesh` file (format in HAVM `src/game/mapmesh.hpp`).
 
 use crate::sim::math::{cross, dot, len, mad, scale, sub, V3};
@@ -257,7 +259,8 @@ struct Clip {
     allsolid: bool,
 }
 
-/// Sweep a box (centre `c`, half extents `e`, moving `d`) against a triangle. The planes of
+/// Sweep a box (centre `c`, half extents `e`, moving `d`) against a triangle: a ray or an upright
+/// line, which have no width to round, and any box that is not a hull. The planes of
 /// their Minkowski sum lie among the separating axes: the box axes, the face normal, and each
 /// triangle edge crossed with each box axis.
 fn clip(c: V3, e: V3, d: V3, tri: &Tri) -> Option<Clip> {
@@ -321,6 +324,195 @@ fn clip(c: V3, e: V3, d: V3, tri: &Tri) -> Option<Clip> {
     (enter < leave && enter > -1.0).then(|| Clip { fraction: enter.max(0.0), normal, startsolid: false, allsolid: false })
 }
 
+/// Sweeps an upright capsule (centre `c`, radius `r`, its axis reaching `h` above and below the
+/// centre, moving `d`) against a triangle. The capsule touches the triangle where a ball touches
+/// the prism the triangle makes when drawn out by `h` either way: its faces, sides, edges and
+/// corners.
+fn clip_capsule(c: V3, r: f32, h: f32, d: V3, tri: &Tri) -> Option<Clip> {
+    for (i, reach) in [r, r, r + h].into_iter().enumerate() {
+        let (lo, hi) = (tri[0][i].min(tri[1][i]).min(tri[2][i]), tri[0][i].max(tri[1][i]).max(tri[2][i]));
+        let skin = reach + DIST_EPSILON;
+        if hi + skin < c[i].min(c[i] + d[i]) || c[i].max(c[i] + d[i]) < lo - skin {
+            return None;
+        }
+    }
+    let c = sub(c, tri[0]);
+    let v = [[0.0; 3], sub(tri[1], tri[0]), sub(tri[2], tri[0])];
+    let face = cross(v[1], v[2]);
+    if len(face) < 1e-6 {
+        return None;
+    }
+    let up = scale(face, 1.0 / len(face));
+    let n = if dot(c, up) < 0.0 { scale(up, -1.0) } else { up };
+    let dist = r + h * n[2].abs();
+    let end = [c[0] + d[0], c[1] + d[1], c[2] + d[2]];
+    let (d1, d2) = (dot(c, n) - dist, dot(end, n) - dist);
+    if d1 > 0.0 {
+        if d2 >= DIST_EPSILON || d2 >= d1 {
+            return None;
+        }
+        let f = (d1 - DIST_EPSILON) / (d1 - d2);
+        let at = mad(c, d, f.max(0.0));
+        // The end that leans into the face touches it first; against an upright one both do.
+        let touches = |end: f32| end * n[2] <= 0.0 && inside(sub([at[0], at[1], at[2] + end], scale(n, r)), &v, up);
+        if touches(-h) || touches(h) {
+            return (f > -1.0).then(|| Clip { fraction: f.max(0.0), normal: n, startsolid: false, allsolid: false });
+        }
+    }
+
+    let wide = |a: V3| a.map(f64::from);
+    let (c, d, v, r, h, skin) = (wide(c), wide(d), v.map(wide), r as f64, h as f64, DIST_EPSILON as f64);
+    let (gap, away) = apart(c, h, &v);
+    if gap <= r {
+        let out = apart(along(c, d, 1.0), h, &v).0 > r;
+        return Some(Clip { fraction: if out { 1.0 } else { 0.0 }, normal: [0.0; 3], startsolid: true, allsolid: !out });
+    }
+    // A hull at rest is a rounding error either side of the skin, where the solves below could
+    // each take it for one already through.
+    if gap < r + skin + 1e-5 {
+        let closing = -dot64(away, d);
+        let f = (gap - r - skin) / closing;
+        return (0.0 < closing && -1.0 < f && f <= 1.0).then(|| Clip { fraction: f.max(0.0) as f32, normal: away.map(|x| x as f32), startsolid: false, allsolid: false });
+    }
+
+    let (mut best, mut normal) = (1.0f64, None);
+    let mut hit = |f: f64, n: [f64; 3]| {
+        if f <= best && (f < best || normal.is_none()) {
+            (best, normal) = (f, Some(n));
+        }
+    };
+    let reach = r + skin;
+    for i in 0..3 {
+        let (a, b) = (v[i], v[(i + 1) % 3]);
+        let e = sub64(b, a);
+        let flat = e[0] * e[0] + e[1] * e[1];
+        if flat > 1e-12 {
+            let l = flat.sqrt();
+            let side = [e[1] / l, -e[0] / l, 0.0];
+            let from = dot64(sub64(c, a), side);
+            let side = if from < 0.0 { side.map(|x| -x) } else { side };
+            let closing = -dot64(side, d);
+            let f = (from.abs() - reach) / closing;
+            if 0.0 < closing && 0.0 <= f {
+                let p = sub64(along(c, d, f), a);
+                let u = (p[0] * e[0] + p[1] * e[1]) / flat;
+                if (0.0..=1.0).contains(&u) && (p[2] - u * e[2]).abs() <= h {
+                    hit(f, side);
+                }
+            }
+        }
+        for z in [-h, h] {
+            let p = [a[0], a[1], a[2] + z];
+            if let Some((f, n)) = enter_rod(c, d, reach, p, e) {
+                hit(f, n);
+            }
+            if let Some((f, n)) = enter_ball(c, d, reach, p) {
+                hit(f, n);
+            }
+        }
+        if let Some((f, n)) = enter_rod(c, d, reach, [a[0], a[1], a[2] - h], [0.0, 0.0, 2.0 * h]) {
+            hit(f, n);
+        }
+    }
+    normal.map(|n| Clip { fraction: best as f32, normal: n.map(|x| x as f32), startsolid: false, allsolid: false })
+}
+
+/// Whether `p`, on the plane of triangle `v` with normal `n`, is within the triangle.
+fn inside(p: V3, v: &Tri, n: V3) -> bool {
+    (0..3).all(|i| 0.0 <= dot(cross(sub(v[(i + 1) % 3], v[i]), sub(p, v[i])), n))
+}
+
+type V64 = [f64; 3];
+
+fn dot64(a: V64, b: V64) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub64(a: V64, b: V64) -> V64 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn along(p: V64, d: V64, f: f64) -> V64 {
+    [p[0] + d[0] * f, p[1] + d[1] * f, p[2] + d[2] * f]
+}
+
+/// When a point moving `d` from `c` comes within `r` of `p`, and the way out from `p` there.
+fn enter_ball(c: V64, d: V64, r: f64, p: V64) -> Option<(f64, V64)> {
+    let w = sub64(c, p);
+    let f = first_root(dot64(d, d), dot64(w, d), dot64(w, w) - r * r)?;
+    Some((f, along(w, d, f).map(|x| x / r)))
+}
+
+/// The same for the side of a rod of radius `r` from `p` to `p + e`, without its ends.
+fn enter_rod(c: V64, d: V64, r: f64, p: V64, e: V64) -> Option<(f64, V64)> {
+    let ee = dot64(e, e);
+    if ee < 1e-12 {
+        return None;
+    }
+    let w = sub64(c, p);
+    let (wu, du) = (dot64(w, e) / ee, dot64(d, e) / ee);
+    let (w1, d1) = (along(w, e, -wu), along(d, e, -du));
+    let f = first_root(dot64(d1, d1), dot64(w1, d1), dot64(w1, w1) - r * r)?;
+    (0.0..=1.0).contains(&(wu + du * f)).then(|| (f, along(w1, d1, f).map(|x| x / r)))
+}
+
+/// The lesser root of `a f² + 2 b f + c` in 0–1, approached from outside.
+fn first_root(a: f64, b: f64, c: f64) -> Option<f64> {
+    let disc = b * b - a * c;
+    if a < 1e-18 || 0.0 <= b || disc < 0.0 || c < 0.0 {
+        return None;
+    }
+    Some(c / (disc.sqrt() - b)).filter(|&f| f <= 1.0)
+}
+
+/// How far the upright segment reaching `h` either side of `c` is from triangle `v`, and the
+/// way from the triangle to it.
+fn apart(c: V64, h: f64, v: &[V64; 3]) -> (f64, V64) {
+    let mut best = (f64::MAX, [0.0; 3]);
+    let mut keep = |w: V64| {
+        let l = dot64(w, w);
+        if l < best.0 {
+            best = (l, w);
+        }
+    };
+    let (e1, e2) = (sub64(v[1], v[0]), sub64(v[2], v[0]));
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    let nn = dot64(n, n);
+    let over = |p: V64| {
+        (0..3).all(|i| {
+            let (e, w) = (sub64(v[(i + 1) % 3], v[i]), sub64(p, v[i]));
+            0.0 <= dot64([e[1] * w[2] - e[2] * w[1], e[2] * w[0] - e[0] * w[2], e[0] * w[1] - e[1] * w[0]], n)
+        })
+    };
+    let ends = [-h, h].map(|z| [c[0], c[1], c[2] + z]);
+    let off = ends.map(|p| dot64(sub64(p, v[0]), n) / nn);
+    if off[0] * off[1] < 0.0 && over(along(ends[0], sub64(ends[1], ends[0]), off[0] / (off[0] - off[1]))) {
+        return (0.0, [0.0; 3]);
+    }
+    for (p, k) in ends.into_iter().zip(off) {
+        if over(p) {
+            keep(n.map(|x| x * k));
+        }
+    }
+    for i in 0..3 {
+        let (a, e) = (v[i], sub64(v[(i + 1) % 3], v[i]));
+        let (w, flat) = (sub64(c, a), e[0] * e[0] + e[1] * e[1]);
+        let level = if flat > 1e-12 { ((w[0] * e[0] + w[1] * e[1]) / flat).clamp(0.0, 1.0) } else { (w[2] / e[2]).clamp(0.0, 1.0) };
+        let ee = dot64(e, e);
+        let nearest = |u: f64| {
+            let q = along(a, e, u);
+            let z = (q[2] - c[2]).clamp(-h, h);
+            sub64([c[0], c[1], c[2] + z], q)
+        };
+        keep(nearest(level));
+        for p in ends {
+            keep(nearest((dot64(sub64(p, a), e) / ee).clamp(0.0, 1.0)));
+        }
+    }
+    let l = best.0.sqrt();
+    (l, if 0.0 < l { best.1.map(|x| x / l) } else { [0.0; 3] })
+}
+
 impl Tracer for World {
     fn ziplines(&self) -> &[Zipline] {
         &self.ziplines
@@ -336,9 +528,11 @@ impl Tracer for World {
         let d = sub(q.end, q.start);
         let lo: V3 = std::array::from_fn(|i| q.start[i].min(q.end[i]) + q.mins[i] - 1.0);
         let hi: V3 = std::array::from_fn(|i| q.start[i].max(q.end[i]) + q.maxs[i] + 1.0);
+        let hull = 0.0 < e[0] && e[0] == e[1] && e[0] <= e[2];
         let mut t = Trace { start: q.start, fraction: 1.0, ..Default::default() };
         self.candidates(lo, hi, |tri| {
-            let Some(k) = clip(c, e, d, tri) else { return };
+            let k = if hull { clip_capsule(c, e[0], e[2] - e[0], d, tri) } else { clip(c, e, d, tri) };
+            let Some(k) = k else { return };
             t.startsolid |= k.startsolid;
             t.allsolid |= k.allsolid;
             if k.allsolid {
@@ -416,5 +610,48 @@ mod tests {
             let near: Vec<usize> = grid.near(lo, hi).into_iter().map(|k| k as usize).filter(|&k| overlaps(&tris[k], lo, hi)).collect();
             assert_eq!(near, all, "box {lo:?} {hi:?}");
         }
+    }
+
+    /// Walks random sweeps in small steps: a capsule never gets into the triangle, and stops
+    /// only where it is a skin away.
+    #[test]
+    fn a_swept_capsule_stops_a_skin_from_the_triangle() {
+        let mut s = 0x1234_5679u32;
+        let mut next = |r: f32| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 * r - r
+        };
+        let (mut hits, mut misses) = (0, 0);
+        for k in 0..20_000 {
+            let mut tri: Tri = std::array::from_fn(|_| [next(100.0), next(100.0), next(60.0)]);
+            match k % 4 {
+                0 => tri.iter_mut().for_each(|v| v[2] = 10.0),
+                1 => tri.iter_mut().for_each(|v| v[0] = 5.0),
+                _ => {}
+            }
+            let c = [next(80.0), next(80.0), next(100.0)];
+            let d = [next(60.0), next(60.0), if k % 3 == 0 { 0.0 } else { next(60.0) }];
+            let h = if k % 5 == 0 { 0.0 } else { 20.0 };
+            let gap = |f: f32| {
+                let at = mad(c, d, f);
+                apart(sub(at, tri[0]).map(f64::from), h as f64, &tri.map(|v| sub(v, tri[0]).map(f64::from))).0 - 16.0
+            };
+            let got = clip_capsule(c, 16.0, h, d, &tri);
+            if gap(0.0) <= 0.0 {
+                assert!(got.is_none_or(|g| g.startsolid), "case {k}");
+                continue;
+            }
+            let end = got.as_ref().map_or(1.0, |g| g.fraction);
+            let least = (0..=200).map(|i| gap(end * i as f32 / 200.0)).fold(f64::MAX, f64::min);
+            assert!(0.02 < least.min(gap(0.0)) || gap(0.0) < 0.032, "case {k}: {least} from {tri:?}, {c:?} + {d:?}, axis {h}, stopped at {end}");
+            match got {
+                Some(g) if 0.0 < g.fraction => {
+                    hits += 1;
+                    assert!((gap(end) - DIST_EPSILON as f64).abs() < 1e-3, "case {k}: stopped {} away", gap(end));
+                }
+                _ => misses += 1,
+            }
+        }
+        assert!(1000 < hits && 1000 < misses, "{hits} hits, {misses} misses");
     }
 }

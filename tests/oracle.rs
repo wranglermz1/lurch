@@ -68,6 +68,78 @@ fn arena_recordings_hold_with_our_own_collision() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// Half extents, and the length of the axis a ray carries beside them, for every trace logged.
+#[test]
+fn recorded_hulls_are_capsules() {
+    let (mut seen, mut bad) = (0, Vec::new());
+    for p in recordings() {
+        for rec in lurch::ltr::open(p.to_str().unwrap()).unwrap() {
+            let rec = rec.unwrap();
+            for t in rec.traces.iter().filter(|t| t.slot & 0x1000 == 0 && t.slot != 0x40) {
+                let half = lurch::ltr::vec3_at(&t.ray, 0x30);
+                if half[0] == 0.0 {
+                    continue;
+                }
+                seen += 1;
+                let axis = lurch::ltr::f32_at(&t.ray, 0x3c);
+                if half[0] != half[1] || axis != half[2] - half[0] {
+                    bad.push(format!("{} seq {:x}: half extents {half:?}, axis {axis}", p.display(), rec.seq));
+                }
+            }
+        }
+    }
+    assert!(1000 < seen && bad.is_empty(), "{seen} hulls\n{}", bad.join("\n"));
+}
+
+/// Straight edges the recordings go over, solved from where a ball 16 in radius touches them:
+/// recording, y, z, and how far off a contact may be (the terrain's edge is not quite straight).
+const EDGES: [(&str, f32, f32, f32); 3] = [("mantle_sprint", 4559.993, -4296.0, 0.002), ("terrain_turn", 5071.989, -4295.939, 0.02), ("terrain_fuzz", 5071.989, -4295.939, 0.02)];
+
+/// Every logged sweep that ended on one of `EDGES` ends in the same place, with the same
+/// normal, against an edge of ours put there.
+#[test]
+fn hulls_touch_a_recorded_edge_where_the_oracle_did() {
+    let mut bad = Vec::new();
+    for (name, y, z, tol) in EDGES {
+        let mut seen = 0;
+        for rec in lurch::ltr::open(&format!("{}/traces/{name}.ltr", env!("CARGO_MANIFEST_DIR"))).unwrap() {
+            let rec = rec.unwrap();
+            for t in rec.traces.iter().filter(|t| t.slot & 0x1000 == 0 && t.slot != 0x40) {
+                let want = lurch::oracle::decode(&t.result);
+                let half = lurch::ltr::vec3_at(&t.ray, 0x30);
+                let n = want.normal;
+                if want.startsolid || want.fraction == 0.0 || 1.0 <= want.fraction || half[0] != 16.0 || 1e-4 < n[0].abs() || !(0.02..0.985).contains(&n[2]) {
+                    continue;
+                }
+                let foot = want.endpos[2] + half[0];
+                if 0.2 < (want.endpos[1] - 16.0 * n[1] - y).abs() || 0.2 < (foot - 16.0 * n[2] - z).abs() {
+                    continue;
+                }
+                seen += 1;
+                let (x, back) = (want.endpos[0], y - 500.0 * n[1].signum());
+                let (a, b) = ([x - 500.0, y, z], [x + 500.0, y, z]);
+                let mut world = lurch::world::World::from_tris(vec![[a, b, [a[0], back, z]], [b, [b[0], back, z], [a[0], back, z]]]);
+                let d = lurch::ltr::vec3_at(&t.ray, 0x10);
+                let q = lurch::sim::HullQuery {
+                    start: want.start,
+                    end: [0, 1, 2].map(|i| want.start[i] + d[i]),
+                    mins: [-half[0], -half[1], 0.0],
+                    maxs: [half[0], half[1], 2.0 * half[2]],
+                    mask: 0,
+                };
+                let got = lurch::sim::Tracer::hull(&mut world, &q);
+                let off = (0..3).map(|i| (got.endpos[i] - want.endpos[i]).abs().max(16.0 * (got.normal[i] - n[i]).abs())).fold(0.0, f32::max);
+                if tol < off {
+                    bad.push(format!("{name} seq {:x}: off by {off}, at {:?} normal {:?}, oracle {:?} normal {n:?}", rec.seq, got.endpos, got.normal, want.endpos));
+                }
+            }
+        }
+        assert!(10 < seen, "{name}: {seen} contacts");
+        println!("{name}: {seen} contacts");
+    }
+    assert!(bad.is_empty(), "{} contacts off\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+}
+
 /// The built-in root motion (`src/sim/rootmotion.rs`, made by `src/bin/rootmotion.rs`) puts
 /// every recorded mantle's animation root where the oracle did. Types never recorded fall back
 /// to the procedural path and are not covered.

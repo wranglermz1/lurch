@@ -128,6 +128,11 @@ order:
 - About 1 ms per trace against a full map mesh; keep the area around the player in memory.
 - The engine leaves a hull about 0.014 units closer to triangle leaves than the 1/32 skin
   in `src/world.rs`. The kernel is reached through the handler tables at `0x1300660` etc.
+- Three straight edges in the recordings (`mantle_climb`, `diag`) hold a hull 1/16 off, not
+  1/32. What sets them apart is not known; `World` keeps 1/32 everywhere.
+- Run flush against a step taller than 16, `World`'s player gains so little a frame at 190
+  frames a second and up that the raised hull slides back off the step's edge, and some runs
+  (about one in eleven at 250) stay there. No recording shows whether the game's do.
 - On the arena floor the 1/32 skin is already right: every logged floor hit (34,130 of them)
   ends where `World` puts it. Only about a third of the fractions match to the bit: the
   engine's numerator is off from the exact distance by ~1e-6, as if the hit were solved in a
