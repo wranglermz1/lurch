@@ -232,8 +232,9 @@ and sets "same wall"; a normal jump clears the count and "same wall".
 ## Traces
 
 Movement traces go through IEngineTrace (`*0xd413e80`) slots `+0x18`, `+0x20`, `+0x38` and `+0x40`;
-capture v3 hooks those. `Ray_t` (0x68 bytes): centre start, delta, start offset, half extents,
-up, flags at `+0x5c`/`+0x5d`. `trace_t` (0x180): start `+0x00`, end `+0x10`, normal `+0x20`,
+capture v3 hooks those. `Ray_t` (0x68 bytes): centre start, delta, start offset, half extents
+(`+0x30`), the half length of a capsule's axis (`+0x3c`: half height less half width, 20 standing,
+7.5 ducked, 0 for the 16-unit cubes, which are balls), up, flags at `+0x5c`/`+0x5d`. `trace_t` (0x180): start `+0x00`, end `+0x10`, normal `+0x20`,
 plane dist `+0x2c`, fraction `+0x30`, allsolid `+0x38`, startsolid `+0x39`, a step flag
 `+0x3b`, surface index `+0x48`, entity `+0x60`. The player hull is (−16,−16,0)–(16,16,72).
 
@@ -379,9 +380,10 @@ Not recovered: where `view_fov` becomes a frustum (whether it is 4:3 Hor+); the 
   prints `(e.z + along.z·k) + 0.01`. On a failed slope move it traces into the caller's trace.
 - Slip (`slipSpeed`, `slipAcceleration`, `0x808e40`) only acts while the player touches
   entities listed at `+0x2ac8`; on plain ground its direction is zero and it does nothing.
-- Categorize refreshes the last-ground time (`+0x3084`) only when its probe hit something and
-  the player is on the ground or left it under 0.1 s ago. Walking off a ledge keeps the time
-  of the last grounded call, which the mantle's 0.25 s coyote window reads.
+- Categorize refreshes the last-ground time (`+0x3084`) only when its probe hit something too
+  steep to stand on, and the player is on the ground or left it under 0.1 s ago. A capsule
+  going over an edge does that for a few calls as its round foot rolls off, which starts the
+  0.25 s window in which the automantle wants jump held.
 
 ## Ghidra caveat
 

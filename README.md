@@ -179,9 +179,13 @@ R5Reloaded install at run time with the arms' textures (`docs/assets.md`). The b
 sequences loaded yet. `docs/feedback.md`.
 
 Collision: `src/world.rs` sweeps the hull against triangles (in memory, or a HAVM `.mesh`).
+The hull is an upright capsule as wide as its box, as in Apex Legends' own engine: every hull
+ray recorded from the R5Reloaded build says so.
 Every mp_rr_arena_empty recording also replays chained with our own collision against its
-floor, exact to `TOL`. No mesh exists for any R5Reloaded map, so collision beyond a flat
-floor is unverified. `tests/testmap.rs` drives a pilot over the test map's steps, ramps,
+floor, exact to `TOL`, and the sweeps that end on two straight edges of
+mp_rr_desertlands_64k_x_64k end in the same place against an edge of ours (to 0.002 units on
+a prop's edge, 0.02 on the terrain's). No mesh exists for any R5Reloaded map, so collision
+beyond a flat floor and those edges is unverified. `tests/testmap.rs` drives a pilot over the test map's steps, ramps,
 walls and hill and holds it to the limits its settings set (no fidelity claim). The test
 map's props lane (loot bin, cargo containers, the Thunderdome barrier, rocks, a fence) is
 read from the install and collides with its drawn triangles, not the models' own collision.
